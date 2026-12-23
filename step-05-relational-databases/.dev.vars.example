@@ -1,0 +1,17 @@
+# Copy this file to .dev.vars (which is git-ignored) and fill in real values.
+# Never commit .dev.vars — it holds real secrets.
+
+# A long random string used by Better Auth to sign sessions and JWTs.
+# Generate one with: openssl rand -base64 32
+BETTER_AUTH_SECRET=replace_with_long_random_string
+
+# The public URL of this Worker. Used by Better Auth to build redirect URIs.
+# For local dev this is always http://localhost:5173.
+BETTER_AUTH_URL=http://localhost:5173
+
+# Neon Postgres connection string (the business database).
+# Copy the POOLED connection string from the Neon console for your step-05-dev
+# branch (Connect -> Connection pooling). It looks like:
+#   postgresql://USER:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/neondb?sslmode=require
+# Keep the real value only in .dev.vars (git-ignored), never here.
+DATABASE_URL=postgresql://user:password@host-pooler.region.aws.neon.tech/neondb?sslmode=require
