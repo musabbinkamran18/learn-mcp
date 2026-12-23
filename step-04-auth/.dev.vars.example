@@ -1,0 +1,10 @@
+# Copy this file to .dev.vars (which is git-ignored) and fill in real values.
+# Never commit .dev.vars — it holds real secrets.
+
+# A long random string used by Better Auth to sign sessions and JWTs.
+# Generate one with: openssl rand -base64 32
+BETTER_AUTH_SECRET=replace_with_long_random_string
+
+# The public URL of this Worker. Used by Better Auth to build redirect URIs.
+# For local dev this is always http://localhost:5173.
+BETTER_AUTH_URL=http://localhost:5173
