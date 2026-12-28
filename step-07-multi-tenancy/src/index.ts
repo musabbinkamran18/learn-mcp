@@ -1,0 +1,1306 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { z } from "zod";
+import { getAuth } from "./auth.ts";
+import { forTenantCtx, type DbEnv } from "./db.ts";
+import { resolveTenant, isAdmin, tenantKey, type TenantContext } from "./tenant.ts";
+import {
+	SCHEMA,
+	BUSINESS_QUESTIONS,
+	QUESTION_KEYS,
+	COMPARISONS,
+	COMPARISON_KEYS,
+	buildListOrdersQuery,
+	ORDERS_PAGE_SIZE,
+	SUMMARY_GROUPS,
+	SUMMARY_GROUP_KEYS,
+	ORDER_WRITES,
+	SETTINGS_QUERIES,
+} from "./sales.ts";
+
+// The Worker's env: Better Auth (D1) plus the Hyperdrive binding to Neon.
+type Env = DbEnv;
+
+// The tenant context resolved once per request (orgId, userId, role, tier).
+// Tools read auth.orgId and auth.role from it; the company is never tool input.
+type AuthContext = TenantContext;
+
+// Render query rows as a short, readable text summary alongside the structured data.
+function renderRows(rows: Array<Record<string, unknown>>): string {
+	if (rows.length === 0) return "No data.";
+	return rows
+		.map((row) =>
+			Object.entries(row)
+				.map(([key, value]) => `${key}: ${value}`)
+				.join(", "),
+		)
+		.join("\n");
+}
+
+// Per-request stores accessed by tool callbacks.
+const envStorage = new AsyncLocalStorage<Env>();
+const authStorage = new AsyncLocalStorage<AuthContext>();
+
+function createServer(): McpServer {
+	const env = envStorage.getStore()!;
+	const auth = authStorage.getStore()!;
+
+	const server = new McpServer({
+		name: "learn-mcp-step-07",
+		version: "0.7.0",
+	});
+
+	// ---- Tools -----------------------------------------------------------
+	// All three tools are read-only and run FIXED SQL we wrote. The model never
+	// writes SQL — it picks a schema view, a named question, or a comparison.
+	// Every business query is scoped to the signed-in company (auth.orgId).
+
+	server.registerTool(
+		"describe_schema",
+		{
+			description:
+				"Describe the sales database: its tables, columns, keys and how they link. Use this when the user asks what data is available, how the schema is designed, or to explain the tables before answering a business question.",
+			inputSchema: z.object({}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async () => {
+			const text = SCHEMA.tables
+				.map(
+					(t) =>
+						`${t.name} — ${t.description}\n  PK (${t.primaryKey.join(", ")})\n  columns: ${t.columns
+							.map((c) => c.name)
+							.join(", ")}`,
+				)
+				.join("\n\n");
+			return {
+				content: [{ type: "text" as const, text }],
+				structuredContent: SCHEMA,
+			};
+		},
+	);
+
+	server.registerTool(
+		"answer_business_question",
+		{
+			description:
+				"Answer a named business question about this company's sales (revenue, top products, best customers, and so on) with a fixed, reviewed SQL query scoped to the signed-in company. Use this for sales questions; pick the closest named question.",
+			inputSchema: z.object({
+				question: z
+					.enum(QUESTION_KEYS)
+					.describe(
+						"Which named question to answer: " +
+							QUESTION_KEYS.map((k) => `${k} (${BUSINESS_QUESTIONS[k].title})`).join(", ") +
+							".",
+					),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ question }) => {
+			const q = BUSINESS_QUESTIONS[question];
+			try {
+				const rows = await forTenantCtx(env, auth, async (client) => {
+					const result = await client.query(q.sql, [auth.orgId]);
+					return result.rows;
+				});
+				return {
+					content: [{ type: "text" as const, text: `${q.title}:\n${renderRows(rows)}` }],
+					structuredContent: { question, title: q.title, rows },
+				};
+			} catch (err) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `Could not answer "${question}": ${err instanceof Error ? err.message : String(err)}`,
+						},
+					],
+					isError: true,
+				};
+			}
+		},
+	);
+
+	server.registerTool(
+		"compare_designs",
+		{
+			description:
+				"Compare the old flat spreadsheet with the normalized tables for one aspect, to show the anomaly the flat design causes. Use this when the user asks why the spreadsheet was a problem or what normalization fixed.",
+			inputSchema: z.object({
+				aspect: z
+					.enum(COMPARISON_KEYS)
+					.describe(
+						"Which comparison to run: " +
+							COMPARISON_KEYS.map((k) => `${k} (${COMPARISONS[k].title})`).join(", ") +
+							".",
+					),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ aspect }) => {
+			const c = COMPARISONS[aspect];
+			try {
+				const { flat, normalized } = await forTenantCtx(env, auth, async (client) => {
+					const flatRes = await client.query(c.flatSql);
+					const normRes = await client.query(c.normalizedSql, [auth.orgId]);
+					return { flat: flatRes.rows, normalized: normRes.rows };
+				});
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text:
+								`${c.title}\n${c.description}\n\n` +
+								`Flat spreadsheet → ${renderRows(flat)}\n` +
+								`Normalized tables → ${renderRows(normalized)}`,
+						},
+					],
+					structuredContent: { aspect, title: c.title, flat, normalized },
+				};
+			} catch (err) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `Could not compare "${aspect}": ${err instanceof Error ? err.message : String(err)}`,
+						},
+					],
+					isError: true,
+				};
+			}
+		},
+	);
+
+	// ---- Production data tools (step 6) ----------------------------------
+	// list_orders, get_sales_summary and create_order all run through forTenant,
+	// so every query is wrapped in a transaction that sets the company from the
+	// verified token. Row-level security filters the rows; the tools also carry
+	// WHERE org_id = $1 as a second guard.
+
+	server.registerTool(
+		"list_orders",
+		{
+			description:
+				"List this company's orders, newest ids last, one page at a time. Use this to browse or look through orders. Optional filters narrow the list; pass the returned nextCursor to get the following page. Never returns the whole table.",
+			inputSchema: z.object({
+				startDate: z
+					.string()
+					.regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD.")
+					.optional()
+					.describe("Only orders on or after this date (YYYY-MM-DD)."),
+				endDate: z
+					.string()
+					.regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD.")
+					.optional()
+					.describe("Only orders on or before this date (YYYY-MM-DD)."),
+				customer: z
+					.string()
+					.min(1)
+					.max(100)
+					.optional()
+					.describe("Only orders whose customer name contains this text."),
+				product: z
+					.string()
+					.min(1)
+					.max(100)
+					.optional()
+					.describe("Only orders that contain a product whose name contains this text."),
+				cursor: z
+					.number()
+					.int()
+					.positive()
+					.optional()
+					.describe("Pass the nextCursor from a previous call to get the next page."),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ startDate, endDate, customer, product, cursor }) => {
+			try {
+				const rows = await forTenantCtx(env, auth, async (client) => {
+					const { text, values } = buildListOrdersQuery(auth.orgId, {
+						startDate: startDate ?? null,
+						endDate: endDate ?? null,
+						customer: customer ?? null,
+						product: product ?? null,
+						cursor: cursor ?? null,
+					});
+					const result = await client.query(text, values);
+					return result.rows;
+				});
+				// We fetched PAGE_SIZE + 1 to detect a next page; trim and expose a cursor.
+				const hasMore = rows.length > ORDERS_PAGE_SIZE;
+				const page = hasMore ? rows.slice(0, ORDERS_PAGE_SIZE) : rows;
+				const nextCursor = hasMore ? Number(page[page.length - 1].order_id) : null;
+				const summary =
+					page.length === 0
+						? "No orders match."
+						: `${page.length} order${page.length === 1 ? "" : "s"}` +
+							(hasMore ? ` (more available — pass cursor ${nextCursor})` : "") +
+							`:\n${renderRows(page)}`;
+				return {
+					content: [{ type: "text" as const, text: summary }],
+					structuredContent: { orders: page, nextCursor },
+				};
+			} catch (err) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `Could not list orders: ${err instanceof Error ? err.message : String(err)}`,
+						},
+					],
+					isError: true,
+				};
+			}
+		},
+	);
+
+	server.registerTool(
+		"get_sales_summary",
+		{
+			description:
+				"Summarize this company's sales as totals grouped by month, product or customer. Use this for a quick roll-up instead of listing raw orders. Returns a small, aggregated result that fits the model's context.",
+			inputSchema: z.object({
+				groupBy: z
+					.enum(SUMMARY_GROUP_KEYS)
+					.describe("Group totals by: month, product (top products), or customer (top customers)."),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ groupBy }) => {
+			const q = BUSINESS_QUESTIONS[SUMMARY_GROUPS[groupBy]];
+			try {
+				const rows = await forTenantCtx(env, auth, async (client) => {
+					const result = await client.query(q.sql, [auth.orgId]);
+					return result.rows;
+				});
+				return {
+					content: [{ type: "text" as const, text: `${q.title} (by ${groupBy}):\n${renderRows(rows)}` }],
+					structuredContent: { groupBy, title: q.title, rows },
+				};
+			} catch (err) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `Could not summarize sales: ${err instanceof Error ? err.message : String(err)}`,
+						},
+					],
+					isError: true,
+				};
+			}
+		},
+	);
+
+	server.registerTool(
+		"create_order",
+		{
+			description:
+				"Record a new order for this company: pick an existing customer and one or more products with quantities. The price charged is the product's current catalog price, copied onto each line. The order and all its lines are saved together or not at all. Use this when the user wants to log or enter a new sale.",
+			inputSchema: z.object({
+				customerId: z.number().int().positive().describe("The customer_id placing the order."),
+				orderDate: z
+					.string()
+					.regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD.")
+					.optional()
+					.describe("The order date (YYYY-MM-DD). Defaults to today."),
+				items: z
+					.array(
+						z.object({
+							productId: z.number().int().positive().describe("The product_id to order."),
+							quantity: z.number().int().positive().max(100000).describe("How many units."),
+						}),
+					)
+					.min(1)
+					.max(100)
+					.describe("The order lines: one product and quantity each."),
+			}),
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: false,
+				idempotentHint: false,
+				openWorldHint: false,
+			},
+		},
+		async ({ customerId, orderDate, items }) => {
+			// Collapse duplicate product ids by summing their quantities, so the
+			// (org_id, order_id, product_id) primary key never collides.
+			const merged = new Map<number, number>();
+			for (const it of items) merged.set(it.productId, (merged.get(it.productId) ?? 0) + it.quantity);
+			const productIds = [...merged.keys()];
+
+			try {
+				const result = await forTenantCtx(env, auth, async (client) => {
+					// Validate the customer belongs to this company.
+					const cust = await client.query(ORDER_WRITES.findCustomer, [auth.orgId, customerId]);
+					if (cust.rows.length === 0) {
+						return { ok: false as const, reason: `Customer ${customerId} not found for your company.` };
+					}
+					// Fetch current prices; every requested product must exist.
+					const prods = await client.query(ORDER_WRITES.findProducts, [auth.orgId, productIds]);
+					const priceById = new Map<number, string>(
+						prods.rows.map((r: { product_id: number; list_price: string }) => [r.product_id, r.list_price]),
+					);
+					const missing = productIds.filter((id) => !priceById.has(id));
+					if (missing.length > 0) {
+						return { ok: false as const, reason: `Unknown product id(s): ${missing.join(", ")}.` };
+					}
+					// Allocate the next order id for this company and insert the header.
+					const next = await client.query(ORDER_WRITES.nextOrderId, [auth.orgId]);
+					const orderId = Number(next.rows[0].next);
+					const date = orderDate ?? new Date().toISOString().slice(0, 10);
+					await client.query(ORDER_WRITES.insertOrder, [auth.orgId, orderId, customerId, date]);
+					// Insert each line, copying the current list_price into unit_price.
+					for (const [productId, quantity] of merged) {
+						await client.query(ORDER_WRITES.insertItem, [
+							auth.orgId,
+							orderId,
+							productId,
+							quantity,
+							priceById.get(productId),
+						]);
+					}
+					const summary = await client.query(ORDER_WRITES.orderSummary, [auth.orgId, orderId]);
+					return { ok: true as const, order: summary.rows[0] };
+				});
+
+				if (!result.ok) {
+					return {
+						content: [{ type: "text" as const, text: result.reason }],
+						isError: true,
+					};
+				}
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `Order created.\n${renderRows([result.order])}`,
+						},
+					],
+					structuredContent: { order: result.order },
+				};
+			} catch (err) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `Could not create the order (nothing was saved): ${err instanceof Error ? err.message : String(err)}`,
+						},
+					],
+					isError: true,
+				};
+			}
+		},
+	);
+
+	// ---- Admin tool ------------------------------------------------------
+	// list_company_members: admin-only tool that shows all members in the
+	// user's organization. Members get a clear 403-style error.
+	server.registerTool(
+		"list_company_members",
+		{
+			description:
+				"List all members of your Stockroom company and their roles. Admin only: use this when an admin user asks who belongs to their company or wants to review team access.",
+			inputSchema: z.object({}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async () => {
+			// Role check: only admins may call this tool.
+			if (!isAdmin(auth)) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: "Access denied. Only company admins can list company members. Contact your admin if you need this information.",
+						},
+					],
+					isError: true,
+				};
+			}
+
+			// Query D1 for all members in this organization.
+			const rows = (await env.DB.prepare(
+				"SELECT userId, role, createdAt FROM member WHERE organizationId = ?",
+			)
+				.bind(auth.orgId)
+				.all()) as { results: Array<{ userId: string; role: string; createdAt: string }> };
+
+			const members = rows.results ?? [];
+			const text =
+				members.length === 0
+					? "No members found."
+					: `${members.length} member${members.length === 1 ? "" : "s"}:\n\n` +
+						members.map((m) => `${m.userId} — ${m.role}`).join("\n");
+
+			return {
+				content: [{ type: "text" as const, text }],
+				structuredContent: { members, total: members.length },
+			};
+		},
+	);
+
+	// ---- Company tools (step 7) ------------------------------------------
+	// A member-only error, returned when a non-admin calls an admin tool. Role is
+	// read fresh each request, so a demoted admin is refused at once.
+	const adminOnly = (what: string) => ({
+		content: [
+			{
+				type: "text" as const,
+				text: `Access denied. Only company admins can ${what}. Ask an admin of your company to do this.`,
+			},
+		],
+		isError: true,
+	});
+
+	const DEFAULT_SETTINGS = { currency: "USD", fiscal_year_start: 1, sales_threshold: 0 };
+	const describeSettings = (s: typeof DEFAULT_SETTINGS) =>
+		`Currency: ${s.currency}. Fiscal year starts in month ${s.fiscal_year_start}. Large-sale threshold: ${s.sales_threshold}.`;
+
+	// list_my_companies: the companies this user belongs to. The company a token
+	// speaks for is chosen at connect time, so this tool only lists — to work in a
+	// different company the user reconnects and picks it. It takes no input and
+	// never reveals another user's companies.
+	server.registerTool(
+		"list_my_companies",
+		{
+			description:
+				"List the Stockroom companies you belong to and your role in each. To work in a different company, reconnect to the server and choose it when you sign in — there is no switch-company tool.",
+			inputSchema: z.object({}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async () => {
+			const rows = (await env.DB.prepare(
+				"SELECT o.name AS name, m.role AS role, m.organizationId AS orgId FROM member m JOIN organization o ON o.id = m.organizationId WHERE m.userId = ?",
+			)
+				.bind(auth.userId)
+				.all()) as { results: Array<{ name: string; role: string; orgId: string }> };
+			const companies = (rows.results ?? []).map((r) => ({
+				name: r.name,
+				role: r.role,
+				current: r.orgId === auth.orgId,
+			}));
+			const text =
+				(companies.length === 0
+					? "You don't belong to any company."
+					: companies
+							.map((c) => `${c.name} — ${c.role}${c.current ? " (current)" : ""}`)
+							.join("\n")) +
+				"\n\nTo work in a different company, reconnect and choose it when you sign in.";
+			return {
+				content: [{ type: "text" as const, text }],
+				structuredContent: { companies },
+			};
+		},
+	);
+
+	// get_company_settings: any member may read. Served from the KV cache when
+	// warm (keyed org:<orgId>:settings), otherwise read from Neon and cached.
+	server.registerTool(
+		"get_company_settings",
+		{
+			description:
+				"Get your Stockroom company's settings: its currency, the month its fiscal year starts, and the order value above which a sale is flagged as large. Any member may read these.",
+			inputSchema: z.object({}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async () => {
+			const key = tenantKey(auth, "settings");
+			const cached = await env.SETTINGS.get(key);
+			if (cached) {
+				const settings = JSON.parse(cached) as typeof DEFAULT_SETTINGS;
+				return {
+					content: [{ type: "text" as const, text: `${describeSettings(settings)} (cached)` }],
+					structuredContent: { settings, cached: true },
+				};
+			}
+			const result = await forTenantCtx(env, auth, (client) =>
+				client.query(SETTINGS_QUERIES.read, [auth.orgId]),
+			);
+			const row = result.rows[0] as
+				| { currency: string; fiscal_year_start: number; sales_threshold: string }
+				| undefined;
+			const settings = row
+				? {
+						currency: row.currency,
+						fiscal_year_start: row.fiscal_year_start,
+						sales_threshold: Number(row.sales_threshold),
+					}
+				: DEFAULT_SETTINGS;
+			await env.SETTINGS.put(key, JSON.stringify(settings), { expirationTtl: 300 });
+			return {
+				content: [{ type: "text" as const, text: describeSettings(settings) }],
+				structuredContent: { settings, cached: false },
+			};
+		},
+	);
+
+	// update_company_settings: admin only. Writes to Neon under RLS, then clears
+	// the company's cached settings so the next read reloads them.
+	server.registerTool(
+		"update_company_settings",
+		{
+			description:
+				"Update your Stockroom company's settings. Admin only. Sets the currency (ISO code like USD), the month the fiscal year starts (1-12), and the large-sale threshold (0 for none).",
+			inputSchema: z.object({
+				currency: z
+					.string()
+					.regex(/^[A-Z]{3}$/)
+					.describe("ISO 4217 currency code in capitals, e.g. USD or PKR"),
+				fiscalYearStart: z
+					.number()
+					.int()
+					.min(1)
+					.max(12)
+					.describe("Month the fiscal year starts, 1 (January) to 12 (December)"),
+				salesThreshold: z
+					.number()
+					.min(0)
+					.describe("Order value at or above which a sale is flagged as large; 0 for no threshold"),
+			}),
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: false,
+				idempotentHint: true,
+				openWorldHint: false,
+			},
+		},
+		async ({ currency, fiscalYearStart, salesThreshold }) => {
+			if (!isAdmin(auth)) return adminOnly("change company settings");
+			const result = await forTenantCtx(env, auth, (client) =>
+				client.query(SETTINGS_QUERIES.upsert, [auth.orgId, currency, fiscalYearStart, salesThreshold]),
+			);
+			const row = result.rows[0] as {
+				currency: string;
+				fiscal_year_start: number;
+				sales_threshold: string;
+			};
+			const settings = {
+				currency: row.currency,
+				fiscal_year_start: row.fiscal_year_start,
+				sales_threshold: Number(row.sales_threshold),
+			};
+			// Clear the cache so the next read reflects the change at once.
+			await env.SETTINGS.delete(tenantKey(auth, "settings"));
+			return {
+				content: [{ type: "text" as const, text: `Settings updated. ${describeSettings(settings)}` }],
+				structuredContent: { settings },
+			};
+		},
+	);
+
+	// invite_member: admin only. Creates a pending invitation bound to this
+	// company. The server sends no email, so the invitee accepts by signing in on
+	// the server with the same verified email (limit recorded in TENANCY.md). No
+	// tool takes a company or user id — only the invitee's email and role.
+	server.registerTool(
+		"invite_member",
+		{
+			description:
+				"Invite someone to your Stockroom company by email, with a role. Admin only. They join once they accept by signing in with that same email.",
+			inputSchema: z.object({
+				email: z.string().email().describe("Email address of the person to invite"),
+				role: z
+					.enum(["member", "admin"])
+					.default("member")
+					.describe("Role they get when they accept the invitation"),
+			}),
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: false,
+				idempotentHint: false,
+				openWorldHint: false,
+			},
+		},
+		async ({ email, role }) => {
+			if (!isAdmin(auth)) return adminOnly("invite members");
+			const now = new Date().toISOString();
+			const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+			await env.DB.prepare(
+				"INSERT INTO invitation (id, organizationId, email, role, status, expiresAt, createdAt, inviterId) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
+			)
+				.bind(crypto.randomUUID(), auth.orgId, email.toLowerCase(), role, expiresAt, now, auth.userId)
+				.run();
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: `Invited ${email} as ${role}. They join once they sign in on this server with that email and accept. The invitation expires in 7 days.`,
+					},
+				],
+				structuredContent: { email: email.toLowerCase(), role, status: "pending" },
+			};
+		},
+	);
+
+	// remove_member: admin only. Removes a member of THIS company by email. A
+	// removed member loses access on their next call (membership is re-checked each
+	// request). Admins can't remove themselves, so a company never loses its admin.
+	server.registerTool(
+		"remove_member",
+		{
+			description:
+				"Remove a member from your Stockroom company by email. Admin only. They lose access on their next request. You cannot remove yourself.",
+			inputSchema: z.object({
+				email: z.string().email().describe("Email address of the member to remove"),
+			}),
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: true,
+				idempotentHint: true,
+				openWorldHint: false,
+			},
+		},
+		async ({ email }) => {
+			if (!isAdmin(auth)) return adminOnly("remove members");
+			const target = (await env.DB.prepare(
+				"SELECT id FROM user WHERE lower(email) = lower(?) LIMIT 1",
+			)
+				.bind(email)
+				.first()) as { id: string } | null;
+			if (!target) {
+				return {
+					content: [{ type: "text" as const, text: `No user with email ${email} is in your company.` }],
+					isError: true,
+				};
+			}
+			if (target.id === auth.userId) {
+				return {
+					content: [
+						{ type: "text" as const, text: "You cannot remove yourself from the company." },
+					],
+					isError: true,
+				};
+			}
+			const res = await env.DB.prepare(
+				"DELETE FROM member WHERE organizationId = ? AND userId = ?",
+			)
+				.bind(auth.orgId, target.id)
+				.run();
+			const removed = (res.meta?.changes ?? 0) > 0;
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: removed
+							? `Removed ${email} from your company. They lose access on their next request.`
+							: `${email} is not a member of your company.`,
+					},
+				],
+				structuredContent: { email: email.toLowerCase(), removed },
+			};
+		},
+	);
+
+	return server;
+}
+
+const handler = createMcpHandler(createServer);
+
+// Shared CSS injected into both auth pages.
+// Full-page split layout: atmospheric image panel left, dark form panel right.
+const AUTH_CSS = `
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{--dark:#0F141E;--ink:#141821;--mid:#433A2D;--brass:#B8893A;--brass-hi:#D2A65A;--bone:#F1EEE8;--form-bg:#08090f}
+html,body{height:100%;overflow:hidden;font-family:'Archivo',system-ui,sans-serif;color:var(--bone);background:var(--form-bg)}
+
+/* ── layout ── */
+.page{display:flex;height:100vh;width:100vw}
+
+/* left image panel */
+.pl{flex:0 0 56%;position:relative;overflow:hidden}
+@media(max-width:900px){.pl{flex:0 0 42%}}
+@media(max-width:640px){.pl{position:fixed;inset:0;z-index:0;flex:none}}
+
+.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center;
+  animation:kb 22s ease-in-out infinite alternate;will-change:transform}
+@keyframes kb{from{transform:scale(1) translate(0,0)}to{transform:scale(1.07) translate(-1.5%,-.8%)}}
+
+.ov{position:absolute;inset:0;
+  background:linear-gradient(to right,rgba(8,9,15,.55) 0%,rgba(8,9,15,.1) 100%),
+             linear-gradient(to top,rgba(8,9,15,.92) 0%,rgba(8,9,15,.0) 55%)}
+
+/* vertical rule on image */
+.vr{position:absolute;top:0;bottom:0;right:0;width:1px;
+  background:linear-gradient(to bottom,transparent,rgba(184,137,58,.35) 20%,rgba(184,137,58,.35) 80%,transparent)}
+
+/* brand block */
+.brand{position:absolute;bottom:0;left:0;right:0;padding:2.75rem 3rem;overflow:hidden}
+.br{height:1px;width:0;background:var(--brass);animation:bw 1s cubic-bezier(.22,1,.36,1) .3s forwards;margin-bottom:1.4rem}
+@keyframes bw{to{width:72px}}
+.bn{font-stretch:125%;font-weight:900;font-size:clamp(2rem,4.2vw,3.5rem);letter-spacing:.06em;
+  text-transform:uppercase;line-height:.95;color:var(--bone);
+  opacity:0;transform:translateX(-28px);animation:sx 1s cubic-bezier(.22,1,.36,1) .42s forwards}
+@keyframes sx{to{opacity:1;transform:translateX(0)}}
+.bt{font-family:'Instrument Serif',serif;font-style:italic;font-size:clamp(.95rem,1.6vw,1.2rem);
+  color:rgba(241,238,232,.5);margin-top:.6rem;
+  opacity:0;transform:translateX(-18px);animation:sx 1s cubic-bezier(.22,1,.36,1) .56s forwards}
+.bbadge{display:inline-flex;align-items:center;gap:.45rem;margin-top:1.1rem;
+  font-stretch:125%;font-size:.62rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--brass);
+  opacity:0;animation:fi .8s ease .9s forwards}
+@keyframes fi{to{opacity:1}}
+.bbadge svg{flex-shrink:0}
+
+/* floating particles on image */
+.pt{position:absolute;border-radius:50%;background:var(--brass);opacity:0;animation:ptf 6s ease-in-out infinite}
+.pt1{width:3px;height:3px;top:30%;left:25%;animation-delay:0s}
+.pt2{width:2px;height:2px;top:55%;left:60%;animation-delay:1.8s}
+.pt3{width:4px;height:4px;top:70%;left:40%;animation-delay:3.4s}
+@keyframes ptf{0%,100%{opacity:0;transform:translateY(0)}50%{opacity:.4;transform:translateY(-12px)}}
+
+/* right form panel */
+.pr{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+  padding:2.5rem 3rem;overflow-y:auto;position:relative;z-index:1}
+@media(max-width:640px){
+  .pr{background:rgba(8,9,15,.88);backdrop-filter:blur(18px);
+    position:relative;z-index:2;padding:2rem 1.5rem;min-height:100vh}
+}
+
+.fw{width:100%;max-width:360px}
+
+/* form heading */
+.fh{font-stretch:125%;font-weight:900;font-size:clamp(1.5rem,2.8vw,2.1rem);letter-spacing:.05em;
+  text-transform:uppercase;color:var(--bone);
+  opacity:0;transform:translateY(14px);animation:up .65s ease .1s forwards}
+.fs{font-family:'Instrument Serif',serif;font-style:italic;font-size:.95rem;
+  color:rgba(241,238,232,.38);margin:.25rem 0 1.4rem;
+  opacity:0;transform:translateY(10px);animation:up .65s ease .18s forwards}
+.fr{height:1px;background:linear-gradient(to right,var(--brass),rgba(184,137,58,.0));
+  margin-bottom:1.4rem;
+  opacity:0;animation:up .5s ease .28s forwards}
+@keyframes up{to{opacity:1;transform:translateY(0)}}
+
+/* fields */
+.field{position:relative;margin-bottom:.85rem;
+  opacity:0;transform:translateY(10px);animation:up .55s ease forwards}
+.f1{animation-delay:.34s}.f2{animation-delay:.42s}.f3{animation-delay:.5s}
+.field input{
+  width:100%;background:rgba(255,255,255,.04);
+  border:1px solid rgba(241,238,232,.1);border-radius:3px;
+  padding:1.2rem 1rem .48rem;color:var(--bone);
+  font-family:'Archivo',sans-serif;font-size:.9375rem;outline:none;
+  transition:border-color .22s,background .22s}
+.field input::placeholder{opacity:0}
+.field input:focus{border-color:var(--brass);background:rgba(184,137,58,.07)}
+.field label{position:absolute;left:1rem;top:50%;transform:translateY(-50%);
+  font-stretch:125%;font-weight:700;font-size:.7rem;letter-spacing:.05em;text-transform:uppercase;
+  color:rgba(241,238,232,.32);pointer-events:none;transition:all .2s}
+.field input:focus+label,.field input:not(:placeholder-shown)+label{
+  top:.4rem;transform:none;font-size:.56rem;color:var(--brass)}
+
+/* button */
+.ba{width:100%;background:var(--brass);color:var(--ink);border:none;border-radius:3px;
+  padding:.82rem 1.5rem;font-family:'Archivo',sans-serif;font-stretch:125%;font-weight:700;
+  font-size:.78rem;letter-spacing:.06em;text-transform:uppercase;cursor:pointer;
+  transition:background .28s,transform .22s;position:relative;overflow:hidden;
+  opacity:0;transform:translateY(10px);animation:up .55s ease .58s forwards}
+.ba::after{content:'';position:absolute;inset:0;
+  background:linear-gradient(135deg,rgba(255,255,255,.18),transparent 55%);opacity:0;transition:opacity .25s}
+.ba:hover:not(:disabled){background:var(--brass-hi);transform:translateY(-2px)}.ba:hover:not(:disabled)::after{opacity:1}
+.ba:disabled{opacity:.5;cursor:not-allowed}
+
+/* spinner */
+.sp{display:inline-block;width:12px;height:12px;border:1.5px solid var(--ink);border-top-color:transparent;
+  border-radius:50%;animation:rot .5s linear infinite;vertical-align:middle;margin-right:.35rem}
+@keyframes rot{to{transform:rotate(360deg)}}
+
+/* error */
+#msg{min-height:1em;margin-top:.5rem;font-size:.77rem;color:#ff7070;text-align:center;
+  opacity:0;transform:translateY(8px);animation:up .5s ease .66s forwards}
+
+/* footer link */
+.fl{margin-top:1rem;text-align:center;font-size:.77rem;color:rgba(241,238,232,.32);
+  opacity:0;animation:fi .8s ease .72s forwards}
+.fl a{color:var(--brass-hi);text-decoration:none;font-stretch:125%;font-weight:700;
+  letter-spacing:.04em;transition:color .2s}
+.fl a:hover{color:var(--bone)}
+
+/* ghost button for success */
+.bg2{display:inline-block;background:transparent;color:var(--brass-hi);
+  border:1px solid rgba(184,137,58,.4);border-radius:3px;
+  padding:.72rem 1.4rem;font-family:'Archivo',sans-serif;font-stretch:125%;font-weight:700;
+  font-size:.77rem;letter-spacing:.06em;text-transform:uppercase;text-decoration:none;
+  cursor:pointer;transition:border-color .22s,color .22s,transform .2s}
+.bg2:hover{border-color:var(--brass-hi);color:var(--bone);transform:translateY(-2px)}
+
+/* success state */
+.sv{display:none;text-align:center;padding:.5rem 0;animation:up .5s ease forwards}
+.ck{width:52px;height:52px;border:1.5px solid var(--brass);border-radius:50%;
+  display:flex;align-items:center;justify-content:center;margin:0 auto 1rem;
+  animation:pop .55s cubic-bezier(.34,1.56,.64,1) forwards}
+@keyframes pop{from{transform:scale(0);opacity:0}to{transform:scale(1);opacity:1}}
+.st{font-stretch:125%;font-weight:900;font-size:1.05rem;letter-spacing:.06em;
+  text-transform:uppercase;margin-bottom:.3rem}
+.ss{font-family:'Instrument Serif',serif;font-style:italic;
+  color:rgba(241,238,232,.45);font-size:.92rem;margin-bottom:1.2rem}
+`;
+
+// Shared Google Fonts import
+const AUTH_FONTS_TAG = `<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:ital,wdth,wght@0,125,700;0,125,800;0,125,900&family=Instrument+Serif:ital@1&display=swap" rel="stylesheet">`;
+
+// Dark city-at-night photo from Unsplash (Luca Bravo, free to use).
+const IMG_SRC = "https://images.unsplash.com/photo-1486325212027-8081e485255e?w=1400&q=85&fit=crop";
+
+// OAuth consent page. Called after sign-in when Claude (or any MCP client)
+// requests access. Calls POST /api/auth/oauth2/consent with { accept, oauth_query }
+// and follows the redirect URL returned in the JSON response.
+const CONSENT_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authorize Access — Stockroom</title>
+${AUTH_FONTS_TAG}
+<style>${AUTH_CSS}
+.scope-list{list-style:none;margin:.9rem 0 1.4rem;display:flex;flex-direction:column;gap:.45rem}
+.scope-list li{display:flex;align-items:center;gap:.6rem;font-size:.83rem;color:rgba(241,238,232,.55)}
+.scope-list li::before{content:'';flex-shrink:0;width:6px;height:6px;border-radius:50%;background:var(--brass)}
+.client-box{display:flex;align-items:center;gap:.75rem;padding:.7rem .9rem;
+  background:rgba(184,137,58,.07);border:1px solid rgba(184,137,58,.18);border-radius:4px;margin-bottom:1.2rem}
+.client-icon{width:32px;height:32px;border-radius:50%;background:rgba(184,137,58,.15);
+  display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.client-name{font-stretch:125%;font-weight:700;font-size:.82rem;letter-spacing:.04em;color:var(--bone)}
+.client-url{font-size:.68rem;color:rgba(241,238,232,.32);font-family:monospace;
+  margin-top:.1rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}
+.btn-row{display:flex;gap:.6rem;margin-top:.4rem}
+.btn-row .ba{flex:1}
+.ba-deny{flex:1;background:transparent;color:rgba(241,238,232,.45);border:1px solid rgba(241,238,232,.12);
+  border-radius:3px;padding:.82rem;font-family:'Archivo',sans-serif;font-stretch:125%;font-weight:700;
+  font-size:.78rem;letter-spacing:.06em;text-transform:uppercase;cursor:pointer;
+  transition:border-color .22s,color .22s;opacity:0;animation:up .55s ease .62s forwards}
+.ba-deny:hover{border-color:rgba(241,238,232,.3);color:var(--bone)}
+#err{margin-top:.5rem;font-size:.77rem;color:#ff7070;text-align:center;min-height:1em}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="pl">
+    <img class="bg" src="${IMG_SRC}" alt="" draggable="false">
+    <div class="ov"></div>
+    <div class="vr"></div>
+    <div class="pt pt1"></div><div class="pt pt2"></div><div class="pt pt3"></div>
+    <div class="brand">
+      <div class="br"></div>
+      <div class="bn">Stockroom</div>
+      <div class="bt">Review before granting access.</div>
+      <div class="bbadge">
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+          <circle cx="5" cy="5" r="4" stroke="#B8893A" stroke-width="1"/>
+          <circle cx="5" cy="5" r="1.5" fill="#B8893A"/>
+        </svg>
+        OAuth 2.0 / PKCE
+      </div>
+    </div>
+  </div>
+
+  <div class="pr">
+    <div class="fw">
+      <div id="main">
+        <div class="fh">Authorize access</div>
+        <div class="fs">An app wants to connect to your account.</div>
+        <div class="fr"></div>
+
+        <div class="client-box" style="opacity:0;animation:up .55s ease .28s forwards">
+          <div class="client-icon">
+            <svg width="16" height="16" fill="none" stroke="#B8893A" stroke-width="1.5" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+              <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
+            </svg>
+          </div>
+          <div>
+            <div class="client-name" id="client-name">App</div>
+            <div class="client-url" id="client-url"></div>
+          </div>
+        </div>
+
+        <div style="font-stretch:125%;font-weight:700;font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;
+          color:rgba(241,238,232,.28);margin-bottom:.3rem;opacity:0;animation:up .5s ease .36s forwards">
+          Permissions requested
+        </div>
+        <ul class="scope-list" id="scope-list" style="opacity:0;animation:up .5s ease .44s forwards"></ul>
+
+        <div class="btn-row">
+          <button class="ba" id="allow-btn">Allow Access</button>
+          <button class="ba-deny" id="deny-btn">Deny</button>
+        </div>
+        <div id="err"></div>
+      </div>
+
+      <div class="sv" id="sv">
+        <div class="ck">
+          <svg width="22" height="22" fill="none" stroke="#B8893A" stroke-width="2" viewBox="0 0 24 24">
+            <polyline points="20 6 9 17 4 12"/>
+          </svg>
+        </div>
+        <div class="st">Access Granted</div>
+        <div class="ss">Returning to the app&hellip;</div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+  const p = new URLSearchParams(location.search);
+
+  // Client info
+  const clientId = p.get('client_id') || '';
+  let clientName = 'Unknown app';
+  try { clientName = new URL(clientId).hostname; } catch {}
+  document.getElementById('client-name').textContent = clientName;
+  document.getElementById('client-url').textContent = clientId;
+
+  // Scope labels
+  const scopeMap = {
+    openid: null,
+    profile: 'Read your name and profile',
+    email: 'Read your email address',
+    offline_access: 'Stay connected between sessions',
+  };
+  const ul = document.getElementById('scope-list');
+  (p.get('scope') || '').split(' ').forEach(s => {
+    const label = scopeMap[s];
+    if (label === null) return;
+    const li = document.createElement('li');
+    li.textContent = label !== undefined ? label : s;
+    ul.appendChild(li);
+  });
+
+  async function decide(accept) {
+    const allowBtn = document.getElementById('allow-btn');
+    const denyBtn = document.getElementById('deny-btn');
+    const err = document.getElementById('err');
+    allowBtn.disabled = true; denyBtn.disabled = true;
+    if (accept) allowBtn.innerHTML = '<span class="sp"></span>Authorizing…';
+    err.textContent = '';
+    try {
+      const r = await fetch('/api/auth/oauth2/consent', {
+        method: 'POST',
+        // Accept: application/json is required — without it Better Auth returns a
+        // real 302 that fetch would follow cross-origin and yield HTML.
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        credentials: 'same-origin',
+        redirect: 'follow',
+        body: JSON.stringify({ accept, oauth_query: location.search }),
+      });
+      const text = await r.text();
+      let data;
+      try { data = JSON.parse(text); }
+      catch { throw new Error('Server returned ' + r.status + ' (' + (r.headers.get('content-type') || '?') + '): ' + text.slice(0, 160)); }
+      if (!r.ok) throw new Error(data.message || data.error_description || data.error || ('Request failed (' + r.status + ')'));
+      if (data.redirect && data.url) {
+        if (accept) {
+          document.getElementById('main').style.display = 'none';
+          document.getElementById('sv').style.display = 'block';
+        }
+        setTimeout(() => { location.href = data.url; }, accept ? 800 : 0);
+      } else {
+        throw new Error('Unexpected response from server');
+      }
+    } catch(e) {
+      err.textContent = e.message;
+      allowBtn.disabled = false; denyBtn.disabled = false;
+      allowBtn.textContent = 'Allow Access';
+    }
+  }
+
+  document.getElementById('allow-btn').addEventListener('click', () => decide(true));
+  document.getElementById('deny-btn').addEventListener('click', () => decide(false));
+})();
+</script>
+</body>
+</html>`;
+
+const SIGN_IN_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign In — Stockroom</title>
+${AUTH_FONTS_TAG}
+<style>${AUTH_CSS}</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- left: image + brand -->
+  <div class="pl">
+    <img class="bg" src="${IMG_SRC}" alt="" draggable="false">
+    <div class="ov"></div>
+    <div class="vr"></div>
+    <div class="pt pt1"></div><div class="pt pt2"></div><div class="pt pt3"></div>
+    <div class="brand">
+      <div class="br"></div>
+      <div class="bn">Stockroom</div>
+      <div class="bt">Sales intelligence, properly done.</div>
+      <div class="bbadge">
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+          <circle cx="5" cy="5" r="4" stroke="#B8893A" stroke-width="1"/>
+          <circle cx="5" cy="5" r="1.5" fill="#B8893A"/>
+        </svg>
+        Secure access
+      </div>
+    </div>
+  </div>
+
+  <!-- right: form -->
+  <div class="pr">
+    <div class="fw">
+      <div class="fh">Welcome back</div>
+      <div class="fs">Sign in to your account</div>
+      <div class="fr"></div>
+
+      <div id="fv">
+        <form id="form">
+          <div class="field f1">
+            <input id="em" type="email" placeholder="x" autocomplete="email" required>
+            <label for="em">Email address</label>
+          </div>
+          <div class="field f2">
+            <input id="pw" type="password" placeholder="x" autocomplete="current-password" required>
+            <label for="pw">Password</label>
+          </div>
+          <button type="submit" id="btn" class="ba">Sign In</button>
+        </form>
+        <div id="msg"></div>
+        <div class="fl">No account? <a href="/sign-up" id="sup">Create one &rarr;</a></div>
+      </div>
+
+      <div class="sv" id="sv">
+        <div class="ck">
+          <svg width="22" height="22" fill="none" stroke="#B8893A" stroke-width="2" viewBox="0 0 24 24">
+            <polyline points="20 6 9 17 4 12"/>
+          </svg>
+        </div>
+        <div class="st">Signed In</div>
+        <div class="ss">Returning you now&hellip;</div>
+      </div>
+    </div>
+  </div>
+
+</div>
+<script>
+  const p=new URLSearchParams(location.search),cb=p.get('callbackURL');
+  if(cb)document.getElementById('sup').href='/sign-up?callbackURL='+encodeURIComponent(cb);
+  document.getElementById('form').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const btn=document.getElementById('btn'),msg=document.getElementById('msg');
+    btn.disabled=true;msg.textContent='';
+    btn.innerHTML='<span class="sp"></span>Signing in…';
+    try{
+      const r=await fetch('/api/auth/sign-in/email',{
+        method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},
+        credentials:'same-origin',
+        body:JSON.stringify({email:document.getElementById('em').value,
+          password:document.getElementById('pw').value})
+      });
+      if(!r.ok){
+        const d=await r.json().catch(()=>({}));
+        throw new Error(d.message||('Sign-in failed ('+r.status+')'));
+      }
+      document.getElementById('fv').style.display='none';
+      document.getElementById('sv').style.display='block';
+      setTimeout(()=>{location.href=cb||'/'},1300);
+    }catch(err){
+      msg.textContent=err.message;btn.disabled=false;btn.textContent='Sign In';
+    }
+  });
+</script>
+</body>
+</html>`;
+
+const SIGN_UP_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Create Account — Stockroom</title>
+${AUTH_FONTS_TAG}
+<style>${AUTH_CSS}</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- left: image + brand -->
+  <div class="pl">
+    <img class="bg" src="${IMG_SRC}" alt="" draggable="false">
+    <div class="ov"></div>
+    <div class="vr"></div>
+    <div class="pt pt1"></div><div class="pt pt2"></div><div class="pt pt3"></div>
+    <div class="brand">
+      <div class="br"></div>
+      <div class="bn">Stockroom</div>
+      <div class="bt">Join the team. Set up your account.</div>
+      <div class="bbadge">
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+          <circle cx="5" cy="5" r="4" stroke="#B8893A" stroke-width="1"/>
+          <circle cx="5" cy="5" r="1.5" fill="#B8893A"/>
+        </svg>
+        Free to start
+      </div>
+    </div>
+  </div>
+
+  <!-- right: form -->
+  <div class="pr">
+    <div class="fw">
+      <div class="fh">Create account</div>
+      <div class="fs">Get started in under a minute.</div>
+      <div class="fr"></div>
+
+      <div id="fv">
+        <form id="form">
+          <div class="field f1">
+            <input id="nm" type="text" placeholder="x" autocomplete="name" required>
+            <label for="nm">Full name</label>
+          </div>
+          <div class="field f2">
+            <input id="em" type="email" placeholder="x" autocomplete="email" required>
+            <label for="em">Email address</label>
+          </div>
+          <div class="field f3">
+            <input id="pw" type="password" placeholder="x" autocomplete="new-password" minlength="8" required>
+            <label for="pw">Password (8+ characters)</label>
+          </div>
+          <button type="submit" id="btn" class="ba">Create Account</button>
+        </form>
+        <div id="msg"></div>
+        <div class="fl">Already have an account? <a href="/sign-in" id="sin">Sign in &rarr;</a></div>
+      </div>
+
+      <div class="sv" id="sv">
+        <div class="ck">
+          <svg width="22" height="22" fill="none" stroke="#B8893A" stroke-width="2" viewBox="0 0 24 24">
+            <polyline points="20 6 9 17 4 12"/>
+          </svg>
+        </div>
+        <div class="st">Account Created</div>
+        <div class="ss">You&rsquo;re all set. Go ahead and sign in.</div>
+        <a href="/sign-in" id="gosin" class="bg2">Go to Sign In &rarr;</a>
+      </div>
+    </div>
+  </div>
+
+</div>
+<script>
+  const p=new URLSearchParams(location.search),cb=p.get('callbackURL');
+  if(cb)document.getElementById('sin').href='/sign-in?callbackURL='+encodeURIComponent(cb);
+  document.getElementById('form').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const btn=document.getElementById('btn'),msg=document.getElementById('msg');
+    btn.disabled=true;msg.textContent='';
+    btn.innerHTML='<span class="sp"></span>Creating…';
+    try{
+      const r=await fetch('/api/auth/sign-up/email',{
+        method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},
+        credentials:'same-origin',
+        body:JSON.stringify({name:document.getElementById('nm').value,
+          email:document.getElementById('em').value,password:document.getElementById('pw').value})
+      });
+      if(!r.ok){
+        const d=await r.json().catch(()=>({}));
+        throw new Error(d.message||('Sign-up failed ('+r.status+')'));
+      }
+      document.getElementById('fv').style.display='none';
+      const sv=document.getElementById('sv');sv.style.display='block';
+      document.getElementById('gosin').href='/sign-in'+(cb?'?callbackURL='+encodeURIComponent(cb):'');
+    }catch(err){
+      msg.textContent=err.message;btn.disabled=false;btn.textContent='Create Account';
+    }
+  });
+</script>
+</body>
+</html>`;
+
+export default {
+	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+		const url = new URL(request.url);
+		const auth = getAuth(env);
+
+		// Better Auth handles all /api/auth/** routes: sign-in, sign-up,
+		// OAuth authorize, token exchange, JWKS, well-known metadata, etc.
+		if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/.well-known/")) {
+			// Await inside the env context so the response is fully produced before
+			// the context unwinds (returning the un-awaited promise can surface as an
+			// opaque runtime exception during sign-up). Any real error is logged and
+			// returned as a clean 500 rather than leaking a stack trace to the client.
+			try {
+				return await envStorage.run(env, () => auth.handler(request));
+			} catch (e) {
+				console.error("auth handler error:", e instanceof Error ? e.stack : String(e));
+				return new Response(JSON.stringify({ message: "Authentication service error." }), {
+					status: 500,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+		}
+
+		// Sign-in, sign-up, and OAuth consent pages.
+		// no-store so browsers never serve a stale copy of these pages — an old
+		// cached version could submit its form natively to the wrong endpoint.
+		const htmlHeaders = {
+			"Content-Type": "text/html;charset=UTF-8",
+			"Cache-Control": "no-store, must-revalidate",
+		};
+		if (url.pathname === "/sign-in") {
+			return new Response(SIGN_IN_HTML, { headers: htmlHeaders });
+		}
+		if (url.pathname === "/sign-up") {
+			return new Response(SIGN_UP_HTML, { headers: htmlHeaders });
+		}
+		if (url.pathname === "/consent") {
+			// Render the OAuth consent page. It calls POST /api/auth/oauth2/consent
+			// and follows the redirect URL that endpoint returns.
+			return new Response(CONSENT_HTML, { headers: htmlHeaders });
+		}
+
+		// All /mcp requests require a valid Bearer token.
+		// requireMcpAuth verifies the JWT (signature, issuer, audience, expiry)
+		// and returns a 401 with the RFC 9728 WWW-Authenticate header if the
+		// token is missing or invalid, so MCP clients can start the OAuth flow.
+		if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
+			// The audience must match the resource the mcp() plugin binds tokens to
+			// (BETTER_AUTH_URL + "/mcp"). Without this, requireMcpAuth defaults the
+			// audience to baseURL (no /mcp) and rejects every valid token with 401.
+			const mcpResponse = await requireMcpAuth(auth, async (req, claims) => {
+				const userId = claims.sub;
+				if (!userId) {
+					return new Response(
+						JSON.stringify({ jsonrpc: "2.0", error: { code: -32603, message: "Token missing sub claim." }, id: null }),
+						{ status: 401, headers: { "Content-Type": "application/json" } },
+					);
+				}
+
+				// Resolve the tenant from D1 on every request so revocations and role
+				// changes take effect immediately (not frozen at token issue time).
+				// A removed member resolves to null and is refused here.
+				const authCtx = await resolveTenant(env, userId);
+				if (!authCtx) {
+					return new Response(
+						JSON.stringify({ jsonrpc: "2.0", error: { code: -32603, message: "No organization found for this user." }, id: null }),
+						{ status: 403, headers: { "Content-Type": "application/json" } },
+					);
+				}
+
+				return envStorage.run(env, () =>
+					authStorage.run(authCtx, () => handler(req, env, ctx)),
+				);
+			}, { resource: `${env.BETTER_AUTH_URL}/mcp` })(request);
+
+			// Better Auth's mcp plugin appends its basePath (/api/auth) to the
+			// well-known URL in the WWW-Authenticate challenge, so clients get the
+			// wrong resource_metadata URL. Rewrite it to the actual endpoint.
+			if (mcpResponse.status === 401) {
+				const wwwAuth = mcpResponse.headers.get("WWW-Authenticate");
+				if (wwwAuth?.includes("resource_metadata")) {
+					const correct = new URL("/.well-known/oauth-protected-resource", url.origin).href;
+					const fixed = wwwAuth.replace(/resource_metadata="[^"]*"/, `resource_metadata="${correct}"`);
+					const headers = new Headers(mcpResponse.headers);
+					headers.set("WWW-Authenticate", fixed);
+					return new Response(mcpResponse.body, { status: 401, headers });
+				}
+			}
+			return mcpResponse;
+		}
+
+		return new Response("Not found", { status: 404 });
+	},
+} satisfies ExportedHandler<Env>;

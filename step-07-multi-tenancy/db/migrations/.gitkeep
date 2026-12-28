@@ -1,0 +1,2 @@
+# Numbered SQL migrations live here (0001_*.sql, 0002_*.sql, ...).
+# `npm run migrate` applies every file that has not run yet, in order.
