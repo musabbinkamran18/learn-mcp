@@ -124,7 +124,7 @@ into my own company so my signed-in account sees numbers without exposing anyone
 
 ## Practice
 
-Practice: 1 _, 2 _, 3 _, 4 _, 5 _, 6 _, 7 _, 8 _, 9 _, 10 _, 11 _, 12 _, 13 _, 14 _, 15 _
+Practice: 1 C, 2 C, 3 B, 4 D, 5 A, 6 C, 7 A, 8 A, 9 A, 10 D, 11 B, 12 A, 13 C, 14 B, 15 D
 
 ## Reflection
 

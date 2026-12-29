@@ -48,7 +48,7 @@ Runs `cf workers types` to regenerate `.cloudflare/types`, then `tsc` to check t
 
 ## Practice answers
 
-Practice: 1 B, 2 D, 3 A, 4 C, 5 A, 6 C, 7 B, 8 D, 9 B, 10 C, 11 D, 12 C, 13 A, 14 A, 15 D
+Practice: 1 C, 2 C, 3 C, 4 A, 5 A, 6 A, 7 D, 8 A, 9 B, 10 D, 11 A, 12 C, 13 B, 14 B, 15 D
 
 ## Reflection
 

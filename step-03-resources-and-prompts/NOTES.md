@@ -75,7 +75,7 @@ Nothing needs to move. Search (finding notes by keyword) stays a tool because th
 
 ## Practice answers
 
-Practice: 1 D, 2 A, 3 B, 4 C, 5 D, 6 A, 7 B, 8 C, 9 D, 10 B, 11 C, 12 B, 13 A, 14 D, 15 A
+Practice: 1 C, 2 C, 3 D, 4 A, 5 C, 6 D, 7 D, 8 B, 9 A, 10 A, 11 C, 12 D, 13 B, 14 A, 15 D
 
 ## Reflection
 

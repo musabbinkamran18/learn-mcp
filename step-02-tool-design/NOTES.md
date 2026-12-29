@@ -51,7 +51,7 @@ ID: `beb4864ba05b4ef7a6fb4cb9fb75496c`
 
 ## Practice answers
 
-Practice: 1 B, 2 A, 3 C, 4 D, 5 A, 6 B, 7 D, 8 A, 9 C, 10 D, 11 A, 12 C, 13 D, 14 C, 15 B
+Practice: 1 C, 2 C, 3 A, 4 C, 5 C, 6 D, 7 B, 8 B, 9 A, 10 B, 11 D, 12 A, 13 D, 14 A, 15 B
 
 ## Reflection
 

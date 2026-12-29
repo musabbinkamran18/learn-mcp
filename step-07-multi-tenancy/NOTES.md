@@ -84,7 +84,7 @@ connection was cold — the retry always succeeded. Neither is a server bug.
 
 ## Practice
 
-Practice: 1 _, 2 _, 3 _, 4 _, 5 _, 6 _, 7 _, 8 _, 9 _, 10 _, 11 _, 12 _, 13 _, 14 _, 15 _
+Practice: 1 C, 2 B, 3 D, 4 C, 5 D, 6 D, 7 D, 8 B, 9 C, 10 B, 11 D, 12 C, 13 B, 14 A, 15 A
 
 ## Reflection
 

@@ -84,7 +84,7 @@ seeded so the cross-tenant tests are real.
 
 ## Practice
 
-Practice: 1 _, 2 _, 3 _, 4 _, 5 _, 6 _, 7 _, 8 _, 9 _, 10 _, 11 _, 12 _, 13 _, 14 _, 15 _
+Practice: 1 C, 2 C, 3 D, 4 A, 5 D, 6 C, 7 D, 8 C, 9 B, 10 B, 11 A, 12 D, 13 A, 14 B, 15 C
 
 ## Reflection
 

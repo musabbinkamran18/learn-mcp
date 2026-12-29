@@ -86,7 +86,7 @@ membership row, so the org resolves the same way on every request.
 
 ## Practice
 
-Practice: 1 _, 2 _, 3 _, 4 _, 5 _, 6 _, 7 _, 8 _, 9 _, 10 _, 11 _, 12 _, 13 _, 14 _, 15 _
+Practice: 1 D, 2 A, 3 C, 4 C, 5 D, 6 A, 7 B, 8 D, 9 B, 10 C, 11 A, 12 D, 13 C, 14 B, 15 D
 
 ## Reflection
 
