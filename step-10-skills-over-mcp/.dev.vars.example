@@ -1,0 +1,39 @@
+# Copy this file to .dev.vars (which is git-ignored) and fill in real values.
+# Never commit .dev.vars — it holds real secrets.
+
+# A long random string used by Better Auth to sign sessions and JWTs.
+# Generate one with: openssl rand -base64 32
+BETTER_AUTH_SECRET=replace_with_long_random_string
+
+# The public URL of this Worker. Used by Better Auth to build redirect URIs.
+# For local dev this is always http://localhost:5173.
+BETTER_AUTH_URL=http://localhost:5173
+
+# Step 10 uses TWO Neon roles on the step-10 branch:
+#
+# 1) DATABASE_URL — the OWNER role. Used ONLY by the migration and seed scripts
+#    (npm run migrate / npm run seed) to create tables, the connector role and
+#    the row-level-security policies. The Worker never uses this.
+#    Copy the POOLED owner connection string for your step-10 branch
+#    (Neon console -> Connect -> Connection pooling). It looks like:
+#      postgresql://OWNER:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/neondb?sslmode=require
+DATABASE_URL=postgresql://owner:password@host-pooler.region.aws.neon.tech/neondb?sslmode=require
+
+# 2) HYPERDRIVE_LOCAL_CONNECTION_STRING — the least-privilege CONNECTOR role
+#    (app_connector, created by migration 0004, NOBYPASSRLS, can read/write rows
+#    but not change the schema). This is what the Worker uses in local dev
+#    through the Hyperdrive binding. In production the same role's string is
+#    stored inside Hyperdrive, not here. Set the connector's password first
+#    (see NOTES.md), then copy its POOLED connection string:
+#      postgresql://app_connector:PASSWORD@ep-xxxx-pooler.REGION.aws.neon.tech/neondb?sslmode=require
+HYPERDRIVE_LOCAL_CONNECTION_STRING=postgresql://app_connector:password@host-pooler.region.aws.neon.tech/neondb?sslmode=require
+
+# The `npm run embed` script embeds policies and product descriptions
+# on YOUR machine, so it calls Workers AI over HTTP and needs an API token and your
+# account id. The Worker itself uses the AI binding and needs neither of these.
+#
+# IMPORTANT: name the token WORKERS_AI_API_TOKEN, NOT CLOUDFLARE_API_TOKEN — `cf`
+# would pick up a CLOUDFLARE_API_TOKEN and use it for deploys too. Create a token
+# with the "Workers AI" permission at https://dash.cloudflare.com/profile/api-tokens
+CLOUDFLARE_ACCOUNT_ID=your_cloudflare_account_id
+WORKERS_AI_API_TOKEN=your_workers_ai_api_token

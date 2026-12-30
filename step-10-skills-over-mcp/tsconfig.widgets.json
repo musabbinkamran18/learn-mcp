@@ -1,0 +1,18 @@
+{
+	"//": "Type-checks the React widgets in widgets/. Separate from the Worker's tsconfig.json because widgets run in the browser (DOM + JSX), while the Worker does not. esbuild bundles these files for real; this config only type-checks them.",
+	"compilerOptions": {
+		"target": "es2022",
+		"lib": ["es2023", "dom", "dom.iterable"],
+		"module": "preserve",
+		"moduleResolution": "bundler",
+		"jsx": "react-jsx",
+		"types": ["react", "react-dom"],
+		"strict": true,
+		"noEmit": true,
+		"allowImportingTsExtensions": true,
+		"isolatedModules": true,
+		"verbatimModuleSyntax": true,
+		"skipLibCheck": true
+	},
+	"include": ["widgets"]
+}

@@ -1,0 +1,67 @@
+{
+	"name": "learn-mcp-step-10",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build:widgets": "node scripts/build-widgets.mjs",
+		"predev": "npm run build:widgets",
+		"dev": "cf dev",
+		"prebuild": "npm run build:widgets",
+		"build": "cf build",
+		"predeploy": "npm run build:widgets",
+		"deploy": "cf deploy",
+		"pretypecheck": "npm run build:widgets",
+		"typecheck": "cf workers types && tsc && tsc -p tsconfig.widgets.json",
+		"pretest": "npm run build:widgets",
+		"test": "vp test && npm run test:db && npm run eval:retrieval && npm run test:widgets && npm run test:skills",
+		"test:db": "node --test test/db/questions.db.mjs test/db/rls.db.mjs test/tenant/helpers.db.mjs test/tenancy/cross-tenant.db.mjs test/search/policy-search.db.mjs",
+		"test:widgets": "node --test test/widgets/widgets.node.mjs",
+		"test:skills": "node --test test/skills/skills.node.mjs",
+		"migrate": "node scripts/migrate.mjs",
+		"migrate:all": "node scripts/migrate-all.mjs",
+		"seed": "node scripts/seed.mjs",
+		"embed": "node scripts/embed.mjs",
+		"eval:retrieval": "node scripts/eval-retrieval.mjs"
+	},
+	"dependencies": {
+		"@better-auth/cimd": "^1.7.31",
+		"@better-auth/mcp": "^1.7.31",
+		"@modelcontextprotocol/server": "^2.4.0",
+		"agents": "^0.37.1",
+		"better-auth": "^1.7.31",
+		"kysely-d1": "^0.4.0",
+		"pg": "^8.13.1",
+		"react": "19.3.1",
+		"react-dom": "19.3.1",
+		"zod": "^4.0.0"
+	},
+	"devDependencies": {
+		"@cloudflare/oxlint-config": "0.3.0",
+		"@cloudflare/vite-plugin": "^2.0.0",
+		"@cloudflare/vitest-plugin": "^1.8.3",
+		"@electric-sql/pglite": "^0.2.17",
+		"@modelcontextprotocol/ext-apps": "^2.2.0",
+		"@types/node": "^22.0.0",
+		"@types/pg": "^8.11.10",
+		"@types/react": "^19.3.4",
+		"@types/react-dom": "^19.3.0",
+		"cf": "^1.2.0",
+		"esbuild": "^0.28.2",
+		"typescript": "^7.0.2",
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
+		"vite-plus": "1.10.0",
+		"vitest": "5.1.2"
+	},
+	"overrides": {
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.4.2000",
+		"vitest": "5.1.2"
+	},
+	"allowScripts": {
+		"workerd": true,
+		"esbuild": true,
+		"core-js-pure": true
+	},
+	"engines": {
+		"node": "^22.19.0 || ^24.11.0 || >=26.0.0"
+	}
+}
