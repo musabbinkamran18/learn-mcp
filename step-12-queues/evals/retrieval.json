@@ -1,0 +1,18 @@
+{
+  "description": "Retrieval question set for search_sales_policy. Six questions per company (profiles a and b from scripts/policies.mjs): five the policies answer, with the document and line that should come back in the top three, and one off-topic question the policies don't cover, which must abstain. Run with `npm run eval:retrieval` (deterministic test embedder, offline, used in CI) or `npm run eval:retrieval -- --real` (the real bge-m3 model, to tune the threshold).",
+  "questions": [
+    { "company": "a", "question": "how much discount can a new customer get on their first order", "expect": { "document": "discounts", "line": 1 } },
+    { "company": "a", "question": "what discount may a standing customer be given on an order over the limit", "expect": { "document": "discounts", "line": 2 } },
+    { "company": "a", "question": "can unopened goods be returned for a full refund", "expect": { "document": "returns", "line": 1 } },
+    { "company": "a", "question": "how many days does an approved customer have to pay the invoice", "expect": { "document": "credit", "line": 1 } },
+    { "company": "a", "question": "what happens to an account that is overdue", "expect": { "document": "credit", "line": 3 } },
+    { "company": "a", "question": "what are the office opening hours", "expect": "abstain" },
+
+    { "company": "b", "question": "how much discount can a new customer get on their first order", "expect": { "document": "discounts", "line": 1 } },
+    { "company": "b", "question": "what discount may a standing customer be given on an order over the limit", "expect": { "document": "discounts", "line": 2 } },
+    { "company": "b", "question": "can unopened goods be returned for a full refund", "expect": { "document": "returns", "line": 1 } },
+    { "company": "b", "question": "can frozen cold chain goods be returned once they leave the depot", "expect": { "document": "returns", "line": 3 } },
+    { "company": "b", "question": "how many days does an approved customer have to pay the invoice", "expect": { "document": "credit", "line": 1 } },
+    { "company": "b", "question": "which paint colour should I use on the warehouse wall", "expect": "abstain" }
+  ]
+}
